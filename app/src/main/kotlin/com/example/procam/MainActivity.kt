@@ -142,7 +142,7 @@ class MainActivity : Activity() {
         buildCandidates()
         if (cands.isEmpty()) { toast("No usable rear camera found"); finish(); return }
         if (camIndex !in cands.indices) {
-            camIndex = cands.indices.minByOrNull { Math.abs(cands[it].equiv - 26f) } ?: 0
+            camIndex = cands.indexOfFirst { it.label.startsWith("MAIN") }.takeIf { it >= 0 } ?: 0
         }
         mode = pickMode(cur)
         mode?.let { modeKey = modeKeyOf(it) }
@@ -223,12 +223,25 @@ class MainActivity : Activity() {
                 if (m.isNotEmpty()) raw += Cand(id, null, c, c, equivFocal(c), m)
             }
         }
-        val sorted = raw.sortedBy { it.equiv }
-        val mainEq = sorted.minByOrNull { Math.abs(it.equiv - 26f) }?.equiv ?: 26f
+        // The phone's default rear camera = the "regular" lens, opened exactly like the first version did.
+        val defId = back.firstOrNull()
+        val defC = defId?.let { manager.getCameraCharacteristics(it) }
+        val defModes = defC?.let { modesFor(it) } ?: emptyList()
+        val main = if (defId != null && defC != null && defModes.isNotEmpty())
+            Cand(defId, null, defC, defC, equivFocal(defC), defModes) else null
+        val mainEq = main?.equiv ?: 26f
+        val others = raw.filter { !(it.physicalId == null && it.openId == defId) }
+            .filter { main == null || Math.abs(it.equiv - mainEq) / mainEq > 0.12f }   // drop duplicates of the main lens
+        val sorted = (others + listOfNotNull(main)).sortedBy { it.equiv }
         sorted.forEach {
             val x = it.equiv / mainEq
-            val name = if (it.equiv < 20f) "UW" else if (x >= 1.8f) "TELE" else "WIDE"
-            it.label = "$name\n${"%.1f".format(x).removeSuffix(".0")}x"
+            val name = when {
+                it === main -> "MAIN"
+                it.equiv < 20f || x < 0.8f -> "UW"
+                x >= 1.8f -> "TELE"
+                else -> "ALT"
+            }
+            it.label = "$name\n${if (it === main) "1" else "%.1f".format(x).removeSuffix(".0")}x"
         }
         cands = sorted
     }
