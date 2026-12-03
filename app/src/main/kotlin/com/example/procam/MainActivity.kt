@@ -16,6 +16,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.OutputConfiguration
@@ -27,6 +28,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.provider.MediaStore
+import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Gravity
@@ -113,6 +115,15 @@ class MainActivity : Activity() {
     private lateinit var zoomLabel: TextView
     private lateinit var zoomBar: SeekBar
     private var lensButtons = listOf<Button>()
+    private lateinit var statusView: TextView
+    private val logLines = ArrayDeque<String>()
+    private val badPhysical = mutableSetOf<String>()
+    private var failLogged = false
+    private val capCb = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
+            if (!failLogged) { failLogged = true; toast("Capture failed (reason ${f.reason}): the camera rejected a setting") }
+        }
+    }
 
     private var mode: Mode? = null
     private var recording = false
@@ -144,8 +155,9 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) {
         super.onRequestPermissionsResult(code, p, r)
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) reconnect()
-        else toast("Camera permission is required")
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+            toast("Camera permission is required")
+        // opening happens in onResume, which runs right after this
     }
 
     override fun onResume() {
@@ -243,7 +255,17 @@ class MainActivity : Activity() {
             manager.openCamera(want, object : CameraDevice.StateCallback() {
                 override fun onOpened(c: CameraDevice) { opening = false; camera = c; createSession() }
                 override fun onDisconnected(c: CameraDevice) { opening = false; c.close(); camera = null }
-                override fun onError(c: CameraDevice, e: Int) { opening = false; c.close(); camera = null; toast("Camera error $e") }
+                override fun onError(c: CameraDevice, e: Int) {
+                    opening = false; c.close(); camera = null
+                    val why = when (e) {
+                        CameraDevice.StateCallback.ERROR_CAMERA_IN_USE -> "camera in use by another app"
+                        CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE -> "too many cameras open"
+                        CameraDevice.StateCallback.ERROR_CAMERA_DISABLED -> "camera disabled by policy"
+                        CameraDevice.StateCallback.ERROR_CAMERA_DEVICE -> "camera device error"
+                        else -> "camera service error"
+                    }
+                    toast("Camera ${c.id} error $e: $why")
+                }
             }, handler)
         } catch (e: Exception) { opening = false; toast("Cannot open camera: ${e.message}") }
     }
@@ -288,15 +310,19 @@ class MainActivity : Activity() {
             if (recording) return
             try { prepareRecorder(m) } catch (e: Exception) { toast("Recorder setup failed: ${e.message}"); return }
         }
-        val st = texture.surfaceTexture!!
+        val st = texture.surfaceTexture ?: return
         st.setDefaultBufferSize(m.size.width, m.size.height)
         configureTransform(m.size)
+        previewSurface?.release()
         val prev = Surface(st)
         previewSurface = prev
         val rec = recorder!!.surface
+        val phys = cur.physicalId?.takeIf { it !in badPhysical }
         val o1 = OutputConfiguration(prev)
         val o2 = OutputConfiguration(rec)
-        cur.physicalId?.let { o1.setPhysicalCameraId(it); o2.setPhysicalCameraId(it) }
+        if (phys != null) { o1.setPhysicalCameraId(phys); o2.setPhysicalCameraId(phys) }
+        failLogged = false
+        log("Starting camera ${cam.id}${if (phys != null) " lens $phys" else ""}  $m")
         val cfg = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR, listOf(o1, o2),
             Executor { handler.post(it) },
@@ -306,11 +332,21 @@ class MainActivity : Activity() {
                     builder = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                         addTarget(prev); addTarget(rec)
                     }
+                    log("Preview running")
                     applyRequest()
                 }
-                override fun onConfigureFailed(sess: CameraCaptureSession) { toast("This lens/resolution combination failed") }
+                override fun onConfigureFailed(sess: CameraCaptureSession) {
+                    if (phys != null) {
+                        badPhysical.add(phys)
+                        toast("Lens $phys can't run on its own here, using the default lens")
+                        createSession()
+                    } else toast("Session failed on camera ${cam.id} at $m")
+                }
             })
-        try { cam.createCaptureSession(cfg) } catch (e: Exception) { toast("Session error: ${e.message}") }
+        try { cam.createCaptureSession(cfg) } catch (e: Exception) {
+            if (phys != null) { badPhysical.add(phys); toast("Lens $phys rejected (${e.message}), using default lens"); createSession() }
+            else toast("Session error: ${e.message}")
+        }
     }
 
     private fun teardown(keepRecorder: Boolean) {
@@ -369,33 +405,42 @@ class MainActivity : Activity() {
     private fun applyRequest() {
         val b = builder ?: return
         val sess = session ?: return
-        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_OFF)
-        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-        b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
-        b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-        b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
-        b.set(CaptureRequest.SENSOR_SENSITIVITY, iso())
-        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs())
-        b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs())
-        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters())
-        b.set(CaptureRequest.FLASH_MODE,
+        val avail: Set<CaptureRequest.Key<*>> =
+            try { cur.openChars.availableCaptureRequestKeys.toSet() } catch (e: Exception) { emptySet() }
+        fun <T> put(k: CaptureRequest.Key<T>, v: T) { if (avail.isEmpty() || avail.contains(k)) b.set(k, v) }
+        val caps = cur.openChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val manual = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+        if (manual) {
+            put(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_OFF)
+            put(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            put(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            put(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
+            put(CaptureRequest.SENSOR_SENSITIVITY, iso())
+            put(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs())
+            put(CaptureRequest.SENSOR_FRAME_DURATION, frameNs())
+            put(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters())
+        } else {
+            put(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            if (!failLogged) log("This camera has no manual sensor support, running in auto")
+        }
+        put(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        put(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+        put(CaptureRequest.FLASH_MODE,
             if (torch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
         val a = cur.openChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         if (a != null) {
             val z = zoomRatio()
             val w = (a.width() / z).toInt(); val h = (a.height() / z).toInt()
             val l = a.left + (a.width() - w) / 2; val t = a.top + (a.height() - h) / 2
-            b.set(CaptureRequest.SCALER_CROP_REGION, Rect(l, t, l + w, t + h))
+            put(CaptureRequest.SCALER_CROP_REGION, Rect(l, t, l + w, t + h))
         }
-        val caps = cur.openChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
         if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)) {
-            b.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-            b.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToGains(kelvin()))
-            b.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, ColorSpaceTransform(
+            put(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            put(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToGains(kelvin()))
+            put(CaptureRequest.COLOR_CORRECTION_TRANSFORM, ColorSpaceTransform(
                 intArrayOf(1, 1, 0, 1, 0, 1,  0, 1, 1, 1, 0, 1,  0, 1, 0, 1, 1, 1)))
         }
-        try { sess.setRepeatingRequest(b.build(), null, handler) } catch (_: Exception) {}
+        try { sess.setRepeatingRequest(b.build(), capCb, handler) } catch (e: Exception) { log("Request error: ${e.message}") }
     }
 
     /** Neutralises a light source of the given colour temperature (Tanner Helland approximation). */
@@ -564,14 +609,22 @@ class MainActivity : Activity() {
         }
         val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#B3000000")); addView(col) }
 
+        val holder = FrameLayout(this)
+        holder.addView(texture, FrameLayout.LayoutParams(-1, -1))
+        statusView = TextView(this).apply {
+            setTextColor(Color.YELLOW); textSize = 11f
+            setBackgroundColor(Color.parseColor("#66000000")); setPadding(dp(6), dp(4), dp(6), dp(4))
+        }
+        holder.addView(statusView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+
         val root: ViewGroup
         if (portrait) {
             root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
-            root.addView(texture, LinearLayout.LayoutParams(-1, 0, 1f))
+            root.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
             root.addView(scroll, LinearLayout.LayoutParams(-1, dp(300)))
         } else {
             root = FrameLayout(this)
-            root.addView(texture, FrameLayout.LayoutParams(-1, -1))
+            root.addView(holder, FrameLayout.LayoutParams(-1, -1))
             root.addView(scroll, FrameLayout.LayoutParams(dp(300), -1, Gravity.END))
         }
 
@@ -655,5 +708,17 @@ class MainActivity : Activity() {
         zoomLabel.text = "Zoom  ${"%.1f".format(zoomRatio())}x  (pinch the preview too)"
     }
 
-    private fun toast(msg: String) = runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+    /** Shows messages on the preview (yellow text, top left) so errors are visible. */
+    private fun log(msg: String) {
+        Log.e("ProCam", msg)
+        synchronized(logLines) { logLines.addLast(msg); while (logLines.size > 6) logLines.removeFirst() }
+        runOnUiThread {
+            if (::statusView.isInitialized) statusView.text = synchronized(logLines) { logLines.joinToString("\n") }
+        }
+    }
+
+    private fun toast(msg: String) {
+        log(msg)
+        runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+    }
 }
